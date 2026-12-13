@@ -6,6 +6,8 @@ import { useWallet } from "@solana/wallet-adapter-react";
 import { useMarkets, usePortfolio } from "@/hooks/data";
 import { TokenIcon } from "@/components/token-icon";
 
+const holderMint = "AaXEAAnSe8XGq6heydeXQ9Y7Suememoxsz6JEMUdefi";
+
 function holdings(tokens) {
   const balances = new Map();
   for (const token of tokens) {
@@ -24,7 +26,7 @@ function formatBalance({ raw, decimals }) {
   return digits.slice(0, -decimals) + (fraction ? "." + fraction : "");
 }
 
-function matchMarkets(markets, balances, now, days, minimum) {
+function matchMarkets(markets, balances, now, days, minimum, includeAll) {
   const rows = [];
   for (const market of markets) {
     const assets = [
@@ -33,7 +35,7 @@ function matchMarkets(markets, balances, now, days, minimum) {
     ];
     const positions = assets.filter(([, mint]) => balances.has(mint))
       .map(([label, mint]) => label + " " + formatBalance(balances.get(mint)));
-    if (!positions.length) continue;
+    if (!includeAll && !positions.length) continue;
     const remaining = Math.ceil((market.maturityDateUnixTs * 1000 - now) / 86400000);
     const spread = Number.isFinite(market.impliedApy) && Number.isFinite(market.underlyingApy)
       ? (market.impliedApy - market.underlyingApy) * 10000 : null;
@@ -48,6 +50,31 @@ function matchMarkets(markets, balances, now, days, minimum) {
   return rows.sort((a,b) => Number(Boolean(b.flags.length)) - Number(Boolean(a.flags.length)) || a.remaining - b.remaining);
 }
 
+function csvReport(rows) {
+  function cell(value) {
+    const text = String(value ?? "");
+    const safe = typeof value === "string" && /^\s*[=+@-]/.test(text) ? "'" + text : text;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }
+  const header = ["Asset","Platform","Vault","Maturity UTC","Implied APY %","Underlying APY %","Spread bp","Flags"];
+  const values = rows.map(({market,spread,flags}) => [
+    market.tokenName, market.platformName, market.vaultAddress,
+    new Date(market.maturityDateUnixTs * 1000).toISOString(),
+    Number.isFinite(market.impliedApy) ? market.impliedApy * 100 : "",
+    Number.isFinite(market.underlyingApy) ? market.underlyingApy * 100 : "",
+    spread, flags.join(" / ")
+  ]);
+  return [header, ...values].map(record => record.map(cell).join(",")).join("\r\n");
+}
+
+function downloadReport(rows) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csvReport(rows)], {type:"text/csv;charset=utf-8"}));
+  link.download = "7579-holder-scan.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
 const row = {display:"flex", flexWrap:"wrap", alignItems:"center", gap:12};
 
 export default function HolderDesk() {
@@ -57,16 +84,29 @@ export default function HolderDesk() {
   const [days, setDays] = useState("7");
   const [minimum, setMinimum] = useState("100");
   const [onlyFlags, setOnlyFlags] = useState(false);
+  const [wide, setWide] = useState(false);
   const owner = publicKey?.toBase58();
   const portfolio = owner && wallet.data?.wallet === owner ? wallet.data : null;
   const ready = portfolio && feed.data;
-  const rows = ready ? matchMarkets(feed.data.markets, holdings(portfolio.tokens), Date.now(), Number(days), Number(minimum)) : [];
+  const balances = holdings(portfolio?.tokens ?? []);
+  const holder = !wallet.isError && balances.has(holderMint);
+  const includeAll = holder && wide;
+  const rows = ready ? matchMarkets(feed.data.markets, balances, Date.now(), Number(days), Number(minimum), includeAll) : [];
   const flagged = rows.filter(item => item.flags.length);
   const shown = onlyFlags ? flagged : rows;
   return <div className="terminal">
     <header className="page-title"><h1>Holder Desk</h1>
       <p>Find listed markets for your Solana tokens. Track principal (PT), yield (YT), standardized yield (SY) and underlying balances by mint.</p>
     </header>
+    <section className="panel">
+      <h2>7579 Works · Holder access</h2>
+      <p style={{overflowWrap:"anywhere"}}>{holderMint}</p>
+      {holder ? <div style={row}>
+        <strong style={{color:"var(--positive)"}}>Unlocked · {formatBalance(balances.get(holderMint))} held</strong>
+        <label><input type="checkbox" checked={includeAll} onChange={event => setWide(event.target.checked)} /> Scan all markets</label>
+        <button className="primary" disabled={!shown.length || feed.isError} onClick={() => downloadReport(shown)}>Export {shown.length} rows (.csv)</button>
+      </div> : <p>Hold any positive balance of this Solana token and connect your wallet to unlock market-wide expiry and spread checks plus CSV export.</p>}
+    </section>
     <section className="panel">
       <div style={row}>
         <label>Expiry window <select value={days} onChange={event => setDays(event.target.value)}>
@@ -88,7 +128,7 @@ export default function HolderDesk() {
         wallet.isError || feed.isError ? <p role="alert">Could not refresh holdings or markets. Retry with Refresh.</p> :
         !ready ? <p>Matching token accounts to markets…</p> :
         <>
-          <h2>{rows.length} matched markets · {flagged.length} flagged</h2>
+          <h2>{rows.length} {includeAll ? 'listed markets' : 'matched markets'} · {flagged.length} flagged</h2>
           {portfolio.errors?.length > 0 && <p role="alert">Some wallet data is unavailable. Matches may be incomplete.</p>}
           {!shown.length && <p>{rows.length ? "No markets match these thresholds." : "No matching token balances found in the current market feed."}</p>}
           {shown.map(({market,positions,remaining,spread,flags}) =>
@@ -98,7 +138,7 @@ export default function HolderDesk() {
                 <Link href={"/markets/"+market.vaultAddress}>{market.tokenName} · {market.platformName} ↗</Link>
                 <strong style={{color:"var(--accent)"}}>{flags.join(" · ")}</strong>
               </div>
-              <p style={{overflowWrap:"anywhere"}}>{positions.join(" · ")}</p>
+              <p style={{overflowWrap:"anywhere"}}>{positions.join(" · ") || "Outside wallet"}</p>
               <div style={row}>
                 <span>{new Date(market.maturityDateUnixTs*1000).toISOString().slice(0,10)} UTC {remaining > 0 && "· "+remaining+"d left"}</span>
                 <span>{spread === null ? "Spread unavailable" : spread.toFixed(1)+" bp spread"}</span>
