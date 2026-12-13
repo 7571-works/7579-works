@@ -1,0 +1,110 @@
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import { useWallet } from "@solana/wallet-adapter-react";
+import { useMarkets, usePortfolio } from "@/hooks/data";
+import { TokenIcon } from "@/components/token-icon";
+
+function holdings(tokens) {
+  const balances = new Map();
+  for (const token of tokens) {
+    const raw = BigInt(token.amount);
+    if (raw <= 0n) continue;
+    const prior = balances.get(token.mint);
+    balances.set(token.mint, { raw: (prior?.raw ?? 0n) + raw, decimals: token.decimals });
+  }
+  return balances;
+}
+
+function formatBalance({ raw, decimals }) {
+  const digits = raw.toString().padStart(decimals + 1, "0");
+  if (!decimals) return digits;
+  const fraction = digits.slice(-decimals).replace(/0+$/, "");
+  return digits.slice(0, -decimals) + (fraction ? "." + fraction : "");
+}
+
+function matchMarkets(markets, balances, now, days, minimum) {
+  const rows = [];
+  for (const market of markets) {
+    const assets = [
+      ["Underlying", market.underlyingAsset.mint],
+      ["PT", market.ptMint], ["YT", market.ytMint], ["SY", market.syMint]
+    ];
+    const positions = assets.filter(([, mint]) => balances.has(mint))
+      .map(([label, mint]) => label + " " + formatBalance(balances.get(mint)));
+    if (!positions.length) continue;
+    const remaining = Math.ceil((market.maturityDateUnixTs * 1000 - now) / 86400000);
+    const spread = Number.isFinite(market.impliedApy) && Number.isFinite(market.underlyingApy)
+      ? (market.impliedApy - market.underlyingApy) * 10000 : null;
+    const flags = [];
+    if (remaining <= 0) flags.push("Matured");
+    else {
+      if (remaining <= days) flags.push("Expiry soon");
+      if (spread !== null && spread + 1e-9 >= minimum) flags.push("Spread threshold met");
+    }
+    rows.push({ market, positions, remaining, spread, flags });
+  }
+  return rows.sort((a,b) => Number(Boolean(b.flags.length)) - Number(Boolean(a.flags.length)) || a.remaining - b.remaining);
+}
+
+const row = {display:"flex", flexWrap:"wrap", alignItems:"center", gap:12};
+
+export default function HolderDesk() {
+  const { publicKey } = useWallet();
+  const feed = useMarkets();
+  const wallet = usePortfolio();
+  const [days, setDays] = useState("7");
+  const [minimum, setMinimum] = useState("100");
+  const [onlyFlags, setOnlyFlags] = useState(false);
+  const owner = publicKey?.toBase58();
+  const portfolio = owner && wallet.data?.wallet === owner ? wallet.data : null;
+  const ready = portfolio && feed.data;
+  const rows = ready ? matchMarkets(feed.data.markets, holdings(portfolio.tokens), Date.now(), Number(days), Number(minimum)) : [];
+  const flagged = rows.filter(item => item.flags.length);
+  const shown = onlyFlags ? flagged : rows;
+  return <div className="terminal">
+    <header className="page-title"><h1>Holder Desk</h1>
+      <p>Find listed markets for your Solana tokens. Track principal (PT), yield (YT), standardized yield (SY) and underlying balances by mint.</p>
+    </header>
+    <section className="panel">
+      <div style={row}>
+        <label>Expiry window <select value={days} onChange={event => setDays(event.target.value)}>
+          {[1,7,14,30,90].map(n => <option key={n} value={n}>{n}d</option>)}
+        </select></label>
+        <label>Minimum spread <select value={minimum} onChange={event => setMinimum(event.target.value)}>
+          {[0,50,100,250,500].map(n => <option key={n} value={n}>{n} bp</option>)}
+        </select></label>
+        <label><input type="checkbox" checked={onlyFlags} onChange={event => setOnlyFlags(event.target.checked)} /> Flagged only</label>
+        {owner && <button className="primary" disabled={wallet.isFetching || feed.isFetching} onClick={() => {
+          wallet.refetch();
+          feed.refetch();
+        }}>Refresh</button>}
+      </div>
+      <p>Flags update while this page is open. Spread equals implied APY minus underlying APY. A shared token balance can appear under several maturities.</p>
+    </section>
+    <section className="panel" aria-live="polite">
+      {!owner ? <><h2>Connect your Solana wallet</h2><p>Use Connect in the header to match your holdings. This view reads public balances without a signature.</p><Link href="/yield-scanner">Browse all markets ↗</Link></> :
+        wallet.isError || feed.isError ? <p role="alert">Could not refresh holdings or markets. Retry with Refresh.</p> :
+        !ready ? <p>Matching token accounts to markets…</p> :
+        <>
+          <h2>{rows.length} matched markets · {flagged.length} flagged</h2>
+          {portfolio.errors?.length > 0 && <p role="alert">Some wallet data is unavailable. Matches may be incomplete.</p>}
+          {!shown.length && <p>{rows.length ? "No markets match these thresholds." : "No matching token balances found in the current market feed."}</p>}
+          {shown.map(({market,positions,remaining,spread,flags}) =>
+            <article key={market.vaultAddress} style={{borderTop:"1px solid var(--line)",padding:"16px 0"}}>
+              <div style={row}>
+                <TokenIcon name={market.tokenName} mint={market.underlyingAsset.mint}/>
+                <Link href={"/markets/"+market.vaultAddress}>{market.tokenName} · {market.platformName} ↗</Link>
+                <strong style={{color:"var(--accent)"}}>{flags.join(" · ")}</strong>
+              </div>
+              <p style={{overflowWrap:"anywhere"}}>{positions.join(" · ")}</p>
+              <div style={row}>
+                <span>{new Date(market.maturityDateUnixTs*1000).toISOString().slice(0,10)} UTC {remaining > 0 && "· "+remaining+"d left"}</span>
+                <span>{spread === null ? "Spread unavailable" : spread.toFixed(1)+" bp spread"}</span>
+              </div>
+            </article>)}
+        </>}
+    </section>
+  </div>;
+}
