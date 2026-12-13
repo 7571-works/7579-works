@@ -1,12 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { useMarkets, usePortfolio } from "@/hooks/data";
 import { TokenIcon } from "@/components/token-icon";
 
-const holderMint = "AaXEAAnSe8XGq6heydeXQ9Y7Suememoxsz6JEMUdefi";
+import { holderMint, checkInMessage } from "@/lib/holder-stake";
 
 function holdings(tokens) {
   const balances = new Map();
@@ -77,6 +77,65 @@ function downloadReport(rows) {
 
 const row = {display:"flex", flexWrap:"wrap", alignItems:"center", gap:12};
 
+function SoftStaking({ owner, holder }) {
+  const { signMessage } = useWallet();
+  const [receipt, setReceipt] = useState(null);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [ready, setReady] = useState(false);
+  const key = "7579-soft-stake-v1:" + owner;
+  useEffect(() => {
+    if (!owner) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem(key));
+      if (saved && Number.isSafeInteger(saved.points) && typeof saved.day === "string") setReceipt(saved);
+      setReady(true);
+    } catch { setNotice("Enable browser storage to save check-ins."); }
+  }, [key, owner]);
+
+  const today = new Date().toISOString().slice(0,10);
+  const done = receipt?.day === today;
+  async function checkIn() {
+    setPending(true);
+    setNotice("");
+    try {
+      const bytes = await signMessage(new TextEncoder().encode(checkInMessage(owner, today)));
+      const signature = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      const response = await fetch("/api/holder-stake", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({wallet:owner, day:today, signature, previous:receipt})
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setNotice(result.error || "Could not verify your check-in.");
+        return;
+      }
+      localStorage.setItem(key, JSON.stringify(result));
+      setReceipt(result);
+      setNotice("Balance verified. Check-in saved.");
+    } catch { setNotice("Check-in incomplete. Check your connection, wallet and browser storage."); }
+    finally { setPending(false); }
+  }
+
+  return <section className="panel" id="staking">
+    <div style={{...row, justifyContent:"space-between"}}>
+      <h2>Soft staking</h2>
+      <strong style={{color:"var(--accent)"}}>{receipt?.points ?? 0} loyalty points</strong>
+    </div>
+    <p>Keep tokens in your wallet. Sign a message once per UTC day to verify a positive balance and earn one non-redeemable point. No lockup, transaction or token payouts.</p>
+    <p>This browser stores your signed progress. Clearing site data resets the tally. Skip check-ins to stop.</p>
+    {!owner ? <p>Connect your Solana wallet to check in.</p> :
+      <div style={row}>
+        <button className="primary" disabled={!ready || !holder || !signMessage || pending || done} onClick={checkIn}>
+          {pending ? "Verifying…" : done ? "Checked in today" : "Sign daily check-in"}
+        </button>
+        {!signMessage && <span>Choose a wallet with message signing.</span>}
+        {receipt && <span>Last check-in {receipt.day} UTC</span>}
+      </div>}
+    <div role="status">{notice}</div>
+  </section>;
+}
+
 export default function HolderDesk() {
   const { publicKey } = useWallet();
   const feed = useMarkets();
@@ -98,6 +157,7 @@ export default function HolderDesk() {
     <header className="page-title"><h1>Holder Desk</h1>
       <p>Find listed markets for your Solana tokens. Track principal (PT), yield (YT), standardized yield (SY) and underlying balances by mint.</p>
     </header>
+    <SoftStaking key={owner || 'offline'} owner={owner} holder={holder} />
     <section className="panel">
       <h2>7579 Works · Holder access</h2>
       <p style={{overflowWrap:"anywhere"}}>{holderMint}</p>
