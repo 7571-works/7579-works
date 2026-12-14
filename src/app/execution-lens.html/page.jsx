@@ -58,6 +58,115 @@ function compareExecutions(original, proposed) {
   return changes.join("\n\n") || "Execution mode and decoded calls match.";
 }
 
+const blankCall = {target:"", value:"0", data:"0x"};
+
+function encodeBatch(entries) {
+  // Dynamic tuple offsets start just after the array length.
+  let offset = entries.length * 32;
+  const offsets = [];
+  const tuples = entries.map((entry, index) => {
+    const target = entry.target.trim();
+    const amount = entry.value.trim();
+    const data = entry.data.trim();
+    const label = "Call " + (index + 1) + " ";
+    if (!/^0x[0-9a-fA-F]{40}$/.test(target) || /^0x0+$/.test(target))
+      throw Error(label + "needs a nonzero 20-byte target.");
+    if (!/^\d{1,78}$/.test(amount) || BigInt(amount) >= 2n ** 256n)
+      throw Error(label + "needs a whole wei amount within uint256.");
+    if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(data))
+      throw Error(label + "needs complete hex bytes starting with 0x.");
+    const bytes = data.slice(2);
+    const padded = bytes.padEnd(Math.ceil(bytes.length / 64) * 64, "0");
+    const tuple = word(target) + word(amount) + word(96) + word(bytes.length / 2) + padded;
+    offsets.push(word(offset));
+    offset += tuple.length / 2;
+    if (offset + 164 > 131072) throw Error("Batch exceeds the 128 KiB inspector limit.");
+    return tuple;
+  });
+  const payload = word(32) + word(entries.length) + offsets.join("") + tuples.join("");
+  const mode = "01".padEnd(64, "0");
+  return "0xe9ae5c53" + mode + word(64) + word(payload.length / 2) + payload;
+}
+
+function editableCalls(input) {
+  const calls = [];
+  decode(input, calls);
+  if (!calls.length) throw Error("This execution contains no calls.");
+  if (input.trim().slice(12,14) !== "00") throw Error("Only revert-on-failure calls can be imported.");
+  return calls.map(call => ({
+    target:"0x" + call.target,
+    value:BigInt("0x" + call.value).toString(),
+    data:"0x" + call.data
+  }));
+}
+
+function Composer({ original, onCompare }) {
+  const [entries, setEntries] = useState([blankCall]);
+  const [output, setOutput] = useState(null);
+  const [message, setMessage] = useState("");
+  function reset(next) {
+    setEntries(next);
+    setOutput(null);
+    setMessage("");
+  }
+  function move(index, step) {
+    const next = entries.slice();
+    const [entry] = next.splice(index, 1);
+    next.splice(index + step, 0, entry);
+    reset(next);
+  }
+  function build() {
+    try {
+      const encoded = encodeBatch(entries);
+      setOutput({encoded, preview:decode(encoded)});
+      setMessage("");
+    } catch (error) { setMessage(error.message); }
+  }
+  const controls = {display:"flex", flexWrap:"wrap", gap:8, alignItems:"center"};
+  return <section className="panel" id="composer" style={{scrollMarginTop:90}}>
+    <h2>Batch Composer</h2>
+    <p>Build ERC-7579 calldata locally. The batch uses revert-on-failure mode. Preview shows encoded requests only. This tool never signs or sends.</p>
+    <div style={controls}>
+      <button onClick={() => reset(editableCalls(exampleBatch()))}>Load example</button>
+      <button disabled={!original.trim()} onClick={() => {
+        try { reset(editableCalls(original)); }
+        catch (error) { setMessage(error.message); }
+      }}>Import from decoder</button>
+    </div>
+    {entries.map((entry,index) => <div key={index} style={{borderTop:"1px solid var(--line)",marginTop:16,paddingTop:12}}>
+      <div style={controls}>
+        <strong>Call {index+1}</strong>
+        <button disabled={!index} onClick={()=>move(index,-1)}>Up</button>
+        <button disabled={index===entries.length-1} onClick={()=>move(index,1)}>Down</button>
+        <button disabled={entries.length===1} onClick={()=>reset(entries.filter((_,i)=>i!==index))}>Remove</button>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,220px),1fr))",gap:12,margin:"12px 0"}}>
+        {Object.entries({target:"Target address",value:"Native value (wei)",data:"Call data (hex)"}).map(([key,label]) =>
+          <label key={key} style={{minWidth:0}}>{label}
+            <input style={{display:"block",width:"100%",boxSizing:"border-box"}} value={entry[key]} spellCheck={false} autoCapitalize="none"
+              onChange={event=>reset(entries.map((item,i)=>i===index?{...item,[key]:event.target.value}:item))}/>
+          </label>)}
+      </div>
+    </div>)}
+    <div style={controls}>
+      <button disabled={entries.length>=256} onClick={()=>reset([...entries,blankCall])}>Add call</button>
+      <button className="primary" onClick={build}>Build and inspect</button>
+    </div>
+    {output && <>
+      <pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",font:"inherit"}}>{output.preview}</pre>
+      <textarea readOnly aria-label="Encoded batch" rows={3} style={{width:"100%",boxSizing:"border-box"}} value={output.encoded} onFocus={e=>e.target.select()}/>
+      <div style={controls}>
+        <button onClick={async ()=>{
+          try { await navigator.clipboard.writeText(output.encoded); setMessage("Batch copied."); }
+          catch { setMessage("Select the encoded batch above to copy manually."); }
+        }}>Copy batch</button>
+        <button disabled={!original.trim()} onClick={()=>onCompare(output.encoded)}>Compare with decoder input</button>
+      </div>
+    </>}
+    <p role="status">{message}</p>
+  </section>;
+}
+
 export default function ExecutionLens() {
   const [input, setInput] = useState("");
   const [result, setResult] = useState("");
@@ -73,7 +182,7 @@ export default function ExecutionLens() {
   }
   const [summary, ...calls] = result.split("\n\n");
   return <div className="terminal">
-    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing.</p></header>
+    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a></p></header>
     <div className="panel">
       <div className="panel-head"><h2><label htmlFor="execution-data">Execute calldata</label></h2></div>
       <textarea id="execution-data" rows={4} maxLength={262146} spellCheck={false} autoCapitalize="none" placeholder="0xe9ae5c53…" value={input}
@@ -88,7 +197,12 @@ export default function ExecutionLens() {
       <p>{summary || "Paste calldata or load the example batch to inspect its calls."}</p>
       {calls.map((call, index) => <pre key={index} style={{margin:0,padding:"12px 0",borderTop:"1px solid var(--line)",font:"inherit",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{call}</pre>)}
     </section>
-    <section className="panel" id="batch-diff">
+    <Composer original={input} onCompare={value => {
+      setProposed(value);
+      compare(input,value);
+      document.getElementById("batch-diff")?.scrollIntoView();
+    }} />
+    <section className="panel" id="batch-diff" style={{scrollMarginTop:90}}>
       <h2>Batch Diff</h2>
       <p>Use the calldata above as the original. Paste a proposed execution below to compare calls by position.</p>
       <label htmlFor="proposed-execution">Proposed calldata</label>
