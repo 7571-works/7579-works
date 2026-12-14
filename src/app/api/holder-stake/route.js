@@ -18,6 +18,18 @@ export async function POST(request) {
   try { checkRateLimit(request, 15); }
   catch { return fail("Please retry in a minute.", 429); }
   const body = await request.json().catch(() => null);
+  if (body?.action === "restore") {
+    const { wallet, previous } = body;
+    if (!process.env.ORDER_SIGNING_SECRET) return fail("Verification unavailable.", 503);
+    if (typeof wallet !== "string" || !previous || typeof previous.day !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(previous.day) || previous.day > new Date().toISOString().slice(0,10) ||
+        !Number.isSafeInteger(previous.points) || previous.points < 1 ||
+        previous.seal !== seal(wallet, previous.day, previous.points)) {
+      return fail("This backup could not be verified for the connected wallet.");
+    }
+    const { day, points, seal: signature } = previous;
+    return Response.json({ day, points, seal: signature });
+  }
   if (!body || typeof body.wallet !== "string" || !/^[a-f0-9]{128}$/.test(body.signature))
     return fail("A signed wallet check-in is required.");
   const { wallet, signature, previous } = body;

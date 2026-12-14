@@ -95,6 +95,54 @@ function SoftStaking({ owner, holder }) {
 
   const today = new Date().toISOString().slice(0,10);
   const done = receipt?.day === today;
+  function saveProgress(result) {
+    const stored = localStorage.getItem(key);
+    const current = stored ? JSON.parse(stored) : null;
+    if (current && (current.points > result.points ||
+        (current.points === result.points && current.day >= result.day))) {
+      setReceipt(current);
+      return false;
+    }
+    localStorage.setItem(key, JSON.stringify(result));
+    setReceipt(result);
+    return true;
+  }
+
+  function exportBackup() {
+    const backup = JSON.stringify({ version: 1, wallet: owner, receipt });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([backup], {type: "application/json"}));
+    link.download = "7579-points-" + owner.slice(0, 6) + "-" + receipt.day + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  }
+
+  async function restore(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setPending(true);
+    setNotice("Verifying backup…");
+    try {
+      if (file.size > 4096) return setNotice("Choose a 7579 points backup.");
+      const backup = JSON.parse(await file.text());
+      if (backup?.version !== 1 || !backup.receipt) return setNotice("Invalid backup file.");
+      if (backup.wallet !== owner) return setNotice("Connect the wallet that created this backup.");
+      const { day, points, seal } = backup.receipt;
+      const response = await fetch("/api/holder-stake", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: "restore", wallet: owner, previous: {day, points, seal}})
+      });
+      const verified = await response.json();
+      if (!response.ok) return setNotice(verified.error || "Verification failed.");
+      setNotice(saveProgress(verified) ? "Verified points restored." : "Your saved progress is already equal or higher.");
+    } catch {
+      setNotice("Restore failed. Check the file, connection and browser storage.");
+    } finally {
+      setPending(false);
+    }
+  }
+
   async function checkIn() {
     setPending(true);
     setNotice("");
@@ -110,9 +158,7 @@ function SoftStaking({ owner, holder }) {
         setNotice(result.error || "Could not verify your check-in.");
         return;
       }
-      localStorage.setItem(key, JSON.stringify(result));
-      setReceipt(result);
-      setNotice("Balance verified. Check-in saved.");
+      setNotice(saveProgress(result) ? "Balance verified. Check-in saved." : "Progress already saved.");
     } catch { setNotice("Check-in incomplete. Check your connection, wallet and browser storage."); }
     finally { setPending(false); }
   }
@@ -123,15 +169,25 @@ function SoftStaking({ owner, holder }) {
       <strong style={{color:"var(--accent)"}}>{receipt?.points ?? 0} loyalty points</strong>
     </div>
     <p>Keep tokens in your wallet. Sign a message once per UTC day to verify a positive balance and earn one non-redeemable point. No lockup, transaction or token payouts.</p>
-    <p>This browser stores your signed progress. Clearing site data resets the tally. Skip check-ins to stop.</p>
+
     {!owner ? <p>Connect your Solana wallet to check in.</p> :
       <div style={row}>
         <button className="primary" disabled={!ready || !holder || !signMessage || pending || done} onClick={checkIn}>
-          {pending ? "Verifying…" : done ? "Checked in today" : "Sign daily check-in"}
+          {pending ? "Please wait…" : done ? "Checked in today" : "Sign daily check-in"}
         </button>
         {!signMessage && <span>Choose a wallet with message signing.</span>}
         {receipt && <span>Last check-in {receipt.day} UTC</span>}
       </div>}
+    <div style={{borderTop:"1px solid var(--line)",marginTop:18,paddingTop:16}}>
+      <h2>Points backup</h2>
+      <p>Save a new file after each check-in. Restore it with the same wallet on another browser before checking in there. The higher total wins. Backups do not combine.</p>
+      <div style={row}>
+        <button disabled={!receipt || pending} onClick={exportBackup}>Download backup</button>
+        <label>Restore backup
+          <input style={{display:"block",maxWidth:"100%",marginTop:6}} type="file" accept=".json,application/json" disabled={!owner || pending || !ready} onChange={restore}/>
+        </label>
+      </div>
+    </div>
     <div role="status">{notice}</div>
   </section>;
 }
