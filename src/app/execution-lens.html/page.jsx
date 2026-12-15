@@ -100,6 +100,66 @@ function editableCalls(input) {
   }));
 }
 
+function reviewBatch(input, limit) {
+  const records = [];
+  decode(input, records);
+  const seen = new Map();
+  const flags = [];
+  let total = 0n;
+  for (const [index, call] of records.entries()) {
+    const number = index + 1;
+    const key = call.target + call.value + call.data;
+    if (seen.has(key)) flags.push("Call " + number + " repeats call " + seen.get(key) + " exactly.");
+    else seen.set(key, number);
+    total += BigInt("0x" + call.value);
+    if (/^095ea7b30{24}[a-f0-9]{40}f{64}$/.test(call.data)) {
+      flags.push("Call " + number + " requests an unlimited approval for 0x" + call.data.slice(32, 72) + ".");
+    }
+  }
+  if (limit !== "" && total > BigInt(limit)) {
+    flags.push("Total native value exceeds your limit by " + (total - BigInt(limit)) + " wei.");
+  }
+  return { total, flags };
+}
+
+function reviewExample() {
+  const entries = editableCalls(exampleBatch(2n ** 256n - 1n));
+  return encodeBatch([...entries, entries[1]]);
+}
+
+function BatchReview({ input, onExample }) {
+  const [limit, setLimit] = useState("");
+  const valid = limit === "" || /^\d{1,80}$/.test(limit);
+  let report;
+  let error;
+  if (input && valid) {
+    try { report = reviewBatch(input, limit); }
+    catch (err) { error = err.message; }
+  }
+  return <section className="panel" id="review" style={{scrollMarginTop:90}}>
+    <h2>Batch Review</h2>
+    <p>Check the calldata above for repeated calls and unlimited approvals. Set a limit on total native value across all calls. This review checks encoded instructions only.</p>
+    <div style={{display:"flex",flexWrap:"wrap",alignItems:"end",gap:12}}>
+      <label>Batch limit (wei)
+        <input inputMode="numeric" maxLength={80} value={limit} placeholder="Optional"
+          style={{display:"block",width:"100%",marginTop:6}} onChange={event=>setLimit(event.target.value)}/>
+      </label>
+      <button onClick={() => {
+        setLimit("150");
+        onExample(reviewExample());
+      }}>Load flagged example</button>
+    </div>
+    <div aria-live="polite" style={{overflowWrap:"anywhere"}}>
+      {!valid && <p>Enter a whole number of wei, or clear the limit.</p>}
+      {error && <p>{error}</p>}
+      {report && <>
+        <p><strong style={{color:"var(--accent)"}}>{report.total.toString()} wei total · {report.flags.length} flags</strong></p>
+        {report.flags.map(flag => <div key={flag} style={{padding:"10px 0",borderTop:"1px solid var(--line)"}}>{flag}</div>)}
+      </>}
+    </div>
+  </section>;
+}
+
 function Composer({ original, onCompare }) {
   const [entries, setEntries] = useState([blankCall]);
   const [output, setOutput] = useState(null);
@@ -182,7 +242,7 @@ export default function ExecutionLens() {
   }
   const [summary, ...calls] = result.split("\n\n");
   return <div className="terminal">
-    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a></p></header>
+    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a></p></header>
     <div className="panel">
       <div className="panel-head"><h2><label htmlFor="execution-data">Execute calldata</label></h2></div>
       <textarea id="execution-data" rows={4} maxLength={262146} spellCheck={false} autoCapitalize="none" placeholder="0xe9ae5c53…" value={input}
@@ -193,6 +253,11 @@ export default function ExecutionLens() {
         <button onClick={() => { const value = exampleBatch(); setComparison(""); setInput(value); inspect(value); }}>Try example batch</button>
       </div>
     </div>
+    <BatchReview input={input} onExample={value => {
+      setInput(value);
+      setComparison("");
+      inspect(value);
+    }}/>
     <section className="panel" aria-live="polite"><h2>Decoded calls</h2>
       <p>{summary || "Paste calldata or load the example batch to inspect its calls."}</p>
       {calls.map((call, index) => <pre key={index} style={{margin:0,padding:"12px 0",borderTop:"1px solid var(--line)",font:"inherit",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{call}</pre>)}
