@@ -127,6 +127,61 @@ function reviewExample() {
   return encodeBatch([...entries, entries[1]]);
 }
 
+function approvalTimeline(input) {
+  const calls = [];
+  decode(input, calls);
+  const groups = new Map();
+  calls.forEach(({ target, data }, index) => {
+    if (!/^095ea7b30{24}[a-f0-9]{104}$/.test(data)) return;
+    const spender = data.slice(32, 72);
+    const key = target + spender;
+    if (!groups.has(key)) groups.set(key, { target, spender, steps: [] });
+    const amount = BigInt("0x" + data.slice(72));
+    let label = amount.toString() + " raw units";
+    if (amount === 0n) label = "Revoke (0)";
+    if (amount === 2n ** 256n - 1n) label = "Unlimited";
+    groups.get(key).steps.push({ number: index + 1, label });
+  });
+  return Array.from(groups.values());
+}
+
+function timelineExample() {
+  const [grant, payment] = editableCalls(exampleBatch(2n ** 256n - 1n));
+  const [revoke] = editableCalls(exampleBatch(0));
+  return encodeBatch([grant, payment, revoke]);
+}
+
+function ApprovalTimeline({input, onExample}) {
+  let groups = [];
+  let error;
+  if (input.trim()) {
+    try { groups = approvalTimeline(input); }
+    catch (reason) { error = reason.message; }
+  }
+  return <section className="panel" id="approvals" style={{scrollMarginTop:90}}>
+    <div className="panel-head" style={{flexWrap:"wrap"}}>
+      <h2>Approval Timeline</h2>
+      <button onClick={() => onExample(timelineExample())}>Try grant and revoke</button>
+    </div>
+    <p>Direct approve calls grouped by contract and spender, interpreted as ERC-20 amounts. The same selector can represent an NFT approval. Actual allowances depend on execution.</p>
+    <div aria-live="polite">
+      {error ? <p>{error}</p> : !input.trim() ? <p>Paste calldata above or load the example.</p> :
+        !groups.length ? <p>No standard direct approve calls found.</p> :
+        groups.map(({target, spender, steps}) =>
+          <article key={target + spender} style={{borderTop:"1px solid var(--line)",padding:"12px 0",overflowWrap:"anywhere"}}>
+            <strong>Contract 0x{target}</strong>
+            <p>Spender 0x{spender}</p>
+            {steps.map(({number, label}, index) =>
+              <div key={number} style={{display:"flex",gap:12,flexWrap:"wrap",padding:"6px 0"}}>
+                <span>Call {number}</span>
+                <strong style={{color:label === "Unlimited" ? "#ffbd76" : "var(--accent)"}}>{label}</strong>
+                {index === steps.length - 1 && <span>Last request</span>}
+              </div>)}
+          </article>)}
+    </div>
+  </section>;
+}
+
 function BatchReview({ input, onExample }) {
   const [limit, setLimit] = useState("");
   const valid = limit === "" || /^\d{1,80}$/.test(limit);
@@ -236,13 +291,18 @@ export default function ExecutionLens() {
     try { setComparison(compareExecutions(a, b)); }
     catch (error) { setComparison(error.message); }
   }
+  function loadExample(value) {
+    setInput(value);
+    setComparison("");
+    inspect(value);
+  }
   function inspect(value) {
     try { setResult(decode(value)); }
     catch (error) { setResult(error.message); }
   }
   const [summary, ...calls] = result.split("\n\n");
   return <div className="terminal">
-    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a></p></header>
+    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a> · <a href="#approvals" style={{color:"var(--accent)"}}>Approval timeline ↓</a></p></header>
     <div className="panel">
       <div className="panel-head"><h2><label htmlFor="execution-data">Execute calldata</label></h2></div>
       <textarea id="execution-data" rows={4} maxLength={262146} spellCheck={false} autoCapitalize="none" placeholder="0xe9ae5c53…" value={input}
@@ -253,11 +313,8 @@ export default function ExecutionLens() {
         <button onClick={() => { const value = exampleBatch(); setComparison(""); setInput(value); inspect(value); }}>Try example batch</button>
       </div>
     </div>
-    <BatchReview input={input} onExample={value => {
-      setInput(value);
-      setComparison("");
-      inspect(value);
-    }}/>
+    <BatchReview input={input} onExample={loadExample}/>
+    <ApprovalTimeline input={input} onExample={loadExample}/>
     <section className="panel" aria-live="polite"><h2>Decoded calls</h2>
       <p>{summary || "Paste calldata or load the example batch to inspect its calls."}</p>
       {calls.map((call, index) => <pre key={index} style={{margin:0,padding:"12px 0",borderTop:"1px solid var(--line)",font:"inherit",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{call}</pre>)}
