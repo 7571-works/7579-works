@@ -151,6 +151,79 @@ function timelineExample() {
   return encodeBatch([grant, payment, revoke]);
 }
 
+function transferSummary(input) {
+  const calls = [];
+  decode(input, calls);
+  const recipients = new Map();
+  let other = 0;
+  function add(address, asset, amount, number) {
+    if (!recipients.has(address)) recipients.set(address, new Map());
+    const totals = recipients.get(address);
+    if (!totals.has(asset)) totals.set(asset, { amount: 0n, calls: [] });
+    const total = totals.get(asset);
+    total.amount += amount;
+    total.calls.push(number);
+  }
+  calls.forEach(({ target, value, data }, index) => {
+    const wei = BigInt("0x" + value);
+    if (wei > 0n) add(target, "native", wei, index + 1);
+    if (/^a9059cbb0{24}[a-f0-9]{104}$/.test(data)) {
+      add(data.slice(32, 72), target, BigInt("0x" + data.slice(72)), index + 1);
+    } else if (data) {
+      other++;
+    }
+  });
+  return { recipients, other };
+}
+
+function transferExample() {
+  const address = number => "0x" + word(number).slice(-40);
+  function transfer(token, amount) {
+    return {target: address(token), value: "0", data: "0xa9059cbb" + word(34) + word(amount)};
+  }
+  return encodeBatch([
+    transfer(17, 750),
+    {target: address(51), value: "100", data: "0x"},
+    transfer(17, 250),
+    transfer(68, 30)
+  ]);
+}
+
+function TransferSummary({ input, onExample }) {
+  let summary;
+  let error;
+  if (input.trim()) {
+    try { summary = transferSummary(input); }
+    catch (reason) { error = reason.message; }
+  }
+  return <section className="panel" id="transfers" style={{scrollMarginTop:90}}>
+    <div className="panel-head" style={{flexWrap:"wrap"}}>
+      <h2>Transfer Summary</h2>
+      <button onClick={() => onExample(transferExample())}>Try four calls</button>
+    </div>
+    <p>Requested native value and direct ERC-20 transfer calls grouped by recipient. Token amounts use raw units. Actual outcomes depend on contract execution.</p>
+    <div aria-live="polite">
+      {error && <p>{error}</p>}
+      {!input.trim() && <p>Paste calldata above or load the example.</p>}
+      {summary && <>
+        <p>Recipients · {summary.recipients.size} &nbsp; Other calls with unparsed data · {summary.other}</p>
+        {Array.from(summary.recipients, ([address, totals]) =>
+          <article key={address} style={{borderTop:"1px solid var(--line)",padding:"12px 0",overflowWrap:"anywhere"}}>
+            <strong>Recipient 0x{address}</strong>
+            {Array.from(totals, ([asset, total]) =>
+              <div key={asset} style={{marginTop:10}}>
+                <span>{asset === "native" ? "Native value" : "Token 0x" + asset}</span>
+                <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+                  <strong style={{color:"var(--accent)"}}>{total.amount.toString()} {asset === "native" ? "wei" : "raw units"}</strong>
+                  <span>{total.calls.length > 1 ? "Calls " : "Call "}{total.calls.join(", ")}</span>
+                </div>
+              </div>)}
+          </article>)}
+      </>}
+    </div>
+  </section>;
+}
+
 function ApprovalTimeline({input, onExample}) {
   let groups = [];
   let error;
@@ -302,7 +375,7 @@ export default function ExecutionLens() {
   }
   const [summary, ...calls] = result.split("\n\n");
   return <div className="terminal">
-    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a> · <a href="#approvals" style={{color:"var(--accent)"}}>Approval timeline ↓</a></p></header>
+    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a> · <a href="#approvals" style={{color:"var(--accent)"}}>Approval timeline ↓</a> · <a href="#transfers" style={{color:"var(--accent)"}}>Transfer summary ↓</a></p></header>
     <div className="panel">
       <div className="panel-head"><h2><label htmlFor="execution-data">Execute calldata</label></h2></div>
       <textarea id="execution-data" rows={4} maxLength={262146} spellCheck={false} autoCapitalize="none" placeholder="0xe9ae5c53…" value={input}
@@ -314,6 +387,7 @@ export default function ExecutionLens() {
       </div>
     </div>
     <BatchReview input={input} onExample={loadExample}/>
+    <TransferSummary input={input} onExample={loadExample}/>
     <ApprovalTimeline input={input} onExample={loadExample}/>
     <section className="panel" aria-live="polite"><h2>Decoded calls</h2>
       <p>{summary || "Paste calldata or load the example batch to inspect its calls."}</p>
