@@ -189,6 +189,90 @@ function transferExample() {
   ]);
 }
 
+function buildPayouts(list, token) {
+  const address = /^0x[0-9a-fA-F]{40}$/;
+  if (token !== null && (!address.test(token) || BigInt(token) === 0n))
+    throw Error("Enter a nonzero ERC-20 contract address.");
+  const seen = new Map();
+  const entries = [];
+  let total = 0n;
+  for (const [index, line] of list.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue;
+    const fields = line.split(",").map(field => field.trim());
+    const [recipient, amount] = fields;
+    const row = "Row " + (index + 1);
+    if (fields.length !== 2 || !address.test(recipient) || BigInt(recipient) === 0n)
+      throw Error(row + " needs a nonzero address and one amount.");
+    if (!/^\d{1,78}$/.test(amount) || BigInt(amount) === 0n || BigInt(amount) >= 2n ** 256n)
+      throw Error(row + " needs a positive whole amount within uint256.");
+    const id = recipient.toLowerCase();
+    if (seen.has(id)) throw Error(row + " repeats the recipient on row " + seen.get(id) + ".");
+    seen.set(id, index + 1);
+    if (seen.size > 256) throw Error("Use at most 256 recipients.");
+    total += BigInt(amount);
+    entries.push(token === null
+      ? { target:recipient, value:amount, data:"0x" }
+      : { target:token, value:"0", data:"0xa9059cbb" + word(recipient) + word(amount) });
+  }
+  if (!entries.length) throw Error("Add at least one recipient.");
+  return { encoded:encodeBatch(entries), count:entries.length, total:total.toString() };
+}
+
+function PayoutBuilder({onInspect}) {
+  const [list, setList] = useState("");
+  const [asset, setAsset] = useState("native");
+  const [token, setToken] = useState("");
+  const [result, setResult] = useState(null);
+  const [message, setMessage] = useState("");
+  function clearPreview() {
+    setResult(null);
+    setMessage("");
+  }
+  function preview() {
+    try {
+      setResult(buildPayouts(list, asset === "native" ? null : token.trim()));
+      setMessage("");
+    } catch (error) {
+      setResult(null);
+      setMessage(error.message);
+    }
+  }
+  const field = {display:"block", width:"100%", boxSizing:"border-box", margin:"8px 0", font:"inherit", background:"var(--bg)", color:"var(--text)", padding:10, border:"1px solid var(--line)"};
+  const controls = {display:"flex", flexWrap:"wrap", alignItems:"center", gap:10};
+  return <section className="panel" id="payouts" style={{scrollMarginTop:90}}>
+    <h2>Payout Builder</h2>
+    <p>Paste up to 256 address,amount rows without a header. Use wei or raw token units. This creates unsigned ERC-7579 calldata only.</p>
+    <div style={controls}>
+      <label>Asset <select value={asset} onChange={e=>{clearPreview(); setAsset(e.target.value); setList("");}}>
+        <option value="native">Native · wei</option><option value="token">ERC-20 · raw units</option>
+      </select></label>
+      <button onClick={()=>{
+        clearPreview();
+        setList("0x" + "11".repeat(20) + ",750\n0x" + "22".repeat(20) + ",250");
+        if (asset === "token") setToken("0x" + "33".repeat(20));
+      }}>Load example rows</button>
+    </div>
+    {asset === "token" && <label>Token contract<input style={field} value={token} spellCheck={false} onChange={e=>{clearPreview(); setToken(e.target.value);}}/></label>}
+    <label>Recipients<textarea style={field} rows={4} spellCheck={false} maxLength={65536} value={list} placeholder="0x…,750" onChange={e=>{clearPreview(); setList(e.target.value);}}/></label>
+    <button className="primary" onClick={preview}>Preview payouts</button>
+    {result && <>
+      <p style={{overflowWrap:"anywhere"}}>{result.count} recipients · {result.total} {asset === "native" ? "wei" : "raw units"}</p>
+      <textarea aria-label="Unsigned payout calldata" style={field} readOnly rows={2} onFocus={e=>e.target.select()} value={result.encoded}/>
+      <div style={controls}>
+        <button onClick={()=>{
+          onInspect(result.encoded);
+          document.getElementById("transfers")?.scrollIntoView();
+        }}>Inspect transfers</button>
+        <button onClick={async()=>{
+          try { await navigator.clipboard.writeText(result.encoded); setMessage("Copied calldata."); }
+          catch { setMessage("Select the calldata above to copy manually."); }
+        }}>Copy calldata</button>
+      </div>
+    </>}
+    <p role="status">{message}</p>
+  </section>;
+}
+
 function TransferSummary({ input, onExample }) {
   let summary;
   let error;
@@ -375,7 +459,7 @@ export default function ExecutionLens() {
   }
   const [summary, ...calls] = result.split("\n\n");
   return <div className="terminal">
-    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a> · <a href="#approvals" style={{color:"var(--accent)"}}>Approval timeline ↓</a> · <a href="#transfers" style={{color:"var(--accent)"}}>Transfer summary ↓</a></p></header>
+    <header className="page-title"><h1>Execution Lens</h1><p>Inspect the calls inside an ERC-7579 execution before signing. <a href="#composer" style={{color:"var(--accent)"}}>Build a batch ↓</a> · <a href="#review" style={{color:"var(--accent)"}}>Review calls ↓</a> · <a href="#approvals" style={{color:"var(--accent)"}}>Approval timeline ↓</a> · <a href="#transfers" style={{color:"var(--accent)"}}>Transfer summary ↓</a> · <a href="#payouts" style={{color:"var(--accent)"}}>Build payouts ↓</a></p></header>
     <div className="panel">
       <div className="panel-head"><h2><label htmlFor="execution-data">Execute calldata</label></h2></div>
       <textarea id="execution-data" rows={4} maxLength={262146} spellCheck={false} autoCapitalize="none" placeholder="0xe9ae5c53…" value={input}
@@ -387,6 +471,7 @@ export default function ExecutionLens() {
       </div>
     </div>
     <BatchReview input={input} onExample={loadExample}/>
+    <PayoutBuilder onInspect={loadExample}/>
     <TransferSummary input={input} onExample={loadExample}/>
     <ApprovalTimeline input={input} onExample={loadExample}/>
     <section className="panel" aria-live="polite"><h2>Decoded calls</h2>
