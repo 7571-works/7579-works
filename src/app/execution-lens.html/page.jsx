@@ -189,12 +189,34 @@ function transferExample() {
   ]);
 }
 
-function buildPayouts(list, token) {
+function splitBudget(rows, totalWeight, budget) {
+  if (!/^\d{1,78}$/.test(budget) || BigInt(budget) < 1n || BigInt(budget) >= 2n ** 256n)
+    throw Error("Enter a positive whole budget within uint256.");
+  const total = BigInt(budget);
+  let remaining = total;
+  for (const row of rows) {
+    const numerator = total * row.amount;
+    row.amount = numerator / totalWeight;
+    row.remainder = numerator % totalWeight;
+    remaining -= row.amount;
+  }
+  // Stable sorting breaks ties in input order without changing the call order.
+  const ranked = [...rows].sort((a,b) => a.remainder === b.remainder ? 0 : a.remainder > b.remainder ? -1 : 1);
+  for (const row of ranked.slice(0, Number(remaining))) {
+    row.amount += 1n;
+    row.roundedUp = true;
+  }
+  if (rows.some(row => row.amount === 0n))
+    throw Error("A recipient would receive zero. Increase the budget or adjust the weights.");
+  return total;
+}
+
+function buildPayouts(list, token, budget = null) {
   const address = /^0x[0-9a-fA-F]{40}$/;
   if (token !== null && (!address.test(token) || BigInt(token) === 0n))
     throw Error("Enter a nonzero ERC-20 contract address.");
   const seen = new Map();
-  const entries = [];
+  const rows = [];
   let total = 0n;
   for (const [index, line] of list.split(/\r?\n/).entries()) {
     if (!line.trim()) continue;
@@ -210,15 +232,19 @@ function buildPayouts(list, token) {
     seen.set(id, index + 1);
     if (seen.size > 256) throw Error("Use at most 256 recipients.");
     total += BigInt(amount);
-    entries.push(token === null
-      ? { target:recipient, value:amount, data:"0x" }
-      : { target:token, value:"0", data:"0xa9059cbb" + word(recipient) + word(amount) });
+    rows.push({ recipient, amount: BigInt(amount) });
   }
-  if (!entries.length) throw Error("Add at least one recipient.");
-  return { encoded:encodeBatch(entries), count:entries.length, total:total.toString() };
+  if (!rows.length) throw Error("Add at least one recipient.");
+  if (budget !== null) total = splitBudget(rows, total, budget);
+  const entries = rows.map(({recipient, amount}) => token === null
+    ? { target:recipient, value:amount.toString(), data:"0x" }
+    : { target:token, value:"0", data:"0xa9059cbb" + word(recipient) + word(amount) });
+  return { encoded:encodeBatch(entries), count:entries.length, total:total.toString(), rows };
 }
 
 function PayoutBuilder({onInspect}) {
+  const [weighted, setWeighted] = useState(false);
+  const [budget, setBudget] = useState("");
   const [list, setList] = useState("");
   const [asset, setAsset] = useState("native");
   const [token, setToken] = useState("");
@@ -230,7 +256,7 @@ function PayoutBuilder({onInspect}) {
   }
   function preview() {
     try {
-      setResult(buildPayouts(list, asset === "native" ? null : token.trim()));
+      setResult(buildPayouts(list, asset === "native" ? null : token.trim(), weighted ? budget : null));
       setMessage("");
     } catch (error) {
       setResult(null);
@@ -241,22 +267,39 @@ function PayoutBuilder({onInspect}) {
   const controls = {display:"flex", flexWrap:"wrap", alignItems:"center", gap:10};
   return <section className="panel" id="payouts" style={{scrollMarginTop:90}}>
     <h2>Payout Builder</h2>
-    <p>Paste up to 256 address,amount rows without a header. Use wei or raw token units. This creates unsigned ERC-7579 calldata only.</p>
+    <p>Paste up to 256 {weighted ? "address,weight" : "address,amount"} rows without a header. Use wei or raw token units. This creates unsigned ERC-7579 calldata only.</p>
     <div style={controls}>
-      <label>Asset <select value={asset} onChange={e=>{clearPreview(); setAsset(e.target.value); setList("");}}>
+      <label>Allocation <select value={weighted ? "weights" : "fixed"} onChange={event=>{
+        clearPreview();
+        setWeighted(event.target.value === "weights");
+      }}>
+        <option value="fixed">Fixed amounts</option>
+        <option value="weights">Weighted split</option>
+      </select></label>
+      <label>Asset <select value={asset} onChange={e=>{clearPreview(); setAsset(e.target.value); setList(""); setBudget("");}}>
         <option value="native">Native · wei</option><option value="token">ERC-20 · raw units</option>
       </select></label>
       <button onClick={()=>{
         clearPreview();
-        setList("0x" + "11".repeat(20) + ",750\n0x" + "22".repeat(20) + ",250");
+        if (weighted) {
+          setBudget("1000");
+          setList(["11","22","33"].map(id => "0x" + id.repeat(20) + ",1").join("\n"));
+        } else setList("0x" + "11".repeat(20) + ",750\n0x" + "22".repeat(20) + ",250");
         if (asset === "token") setToken("0x" + "33".repeat(20));
       }}>Load example rows</button>
     </div>
     {asset === "token" && <label>Token contract<input style={field} value={token} spellCheck={false} onChange={e=>{clearPreview(); setToken(e.target.value);}}/></label>}
+    {weighted && <>
+      <label>Total budget ({asset === "native" ? "wei" : "raw units"})<input style={field} inputMode="numeric" value={budget} onChange={e=>{clearPreview(); setBudget(e.target.value);}}/></label>
+      <p>Use positive whole weights. Leftover units go to the largest fractional shares, with ties resolved in row order.</p>
+    </>}
     <label>Recipients<textarea style={field} rows={4} spellCheck={false} maxLength={65536} value={list} placeholder="0x…,750" onChange={e=>{clearPreview(); setList(e.target.value);}}/></label>
     <button className="primary" onClick={preview}>Preview payouts</button>
     {result && <>
       <p style={{overflowWrap:"anywhere"}}>{result.count} recipients · {result.total} {asset === "native" ? "wei" : "raw units"}</p>
+      {weighted && result.rows.map(row => <div key={row.recipient} style={{padding:"8px 0",overflowWrap:"anywhere",borderTop:"1px solid var(--line)"}}>
+        {row.recipient} · <strong style={{color:"var(--accent)"}}>{row.amount.toString()}</strong>{row.roundedUp && " (includes 1 rounding unit)"}
+      </div>)}
       <textarea aria-label="Unsigned payout calldata" style={field} readOnly rows={2} onFocus={e=>e.target.select()} value={result.encoded}/>
       <div style={controls}>
         <button onClick={()=>{
